@@ -21,7 +21,7 @@ from xgboost import XGBClassifier
 # 1. APPLICATION & PAGE CONFIGURATION
 # =============================================================================
 st.set_page_config(
-    page_title="PhishCheck - Cybersecurity Screening",
+    page_title="PhishCheck - URL Cybersecurity Screening",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -146,7 +146,7 @@ FEATURE_COLUMNS = [
     "count_at",
 ]
 
-# Strict Downcasted Numeric Types for Memory Optimization
+# Strict Downcasted Numeric Types for Memory Optimization on Intel i5
 DTYPE_MAPPING = {
     "url_length": np.int16,
     "domain_length": np.int16,
@@ -166,7 +166,8 @@ DTYPE_MAPPING = {
 def extract_lexical_features(raw_url: str) -> pd.DataFrame:
     """
     Parses and extracts the standardized 8 lexical features from a raw URL string.
-    Ensures memory downcasting to int16/int8.
+    Ensures memory downcasting to int16/int8 and aligns string calculation with url_cleaned
+    so it matches the exact format used during model training.
     """
     url_cleaned = raw_url.strip()
     if not url_cleaned.startswith(("http://", "https://")):
@@ -176,15 +177,16 @@ def extract_lexical_features(raw_url: str) -> pd.DataFrame:
     domain_str = parsed.netloc if parsed.netloc else ""
     path_str = parsed.path if parsed.path else ""
 
+    # Feature calculations aligned to url_cleaned
     feat_dict = {
-        "url_length": np.int16(len(raw_url)),
+        "url_length": np.int16(len(url_cleaned)),
         "domain_length": np.int16(len(domain_str)),
         "path_length": np.int16(len(path_str)),
-        "count_question": np.int8(raw_url.count("?")),
-        "count_hyphen": np.int8(raw_url.count("-")),
-        "count_equal": np.int8(raw_url.count("=")),
-        "count_dot": np.int8(raw_url.count(".")),
-        "count_at": np.int8(raw_url.count("@")),
+        "count_question": np.int8(url_cleaned.count("?")),
+        "count_hyphen": np.int8(url_cleaned.count("-")),
+        "count_equal": np.int8(url_cleaned.count("=")),
+        "count_dot": np.int8(url_cleaned.count(".")),
+        "count_at": np.int8(url_cleaned.count("@")),
     }
     return pd.DataFrame([feat_dict])
 
@@ -200,9 +202,9 @@ def analyze_feature_triggers(features: pd.DataFrame, is_phishing: bool) -> str:
             anomalies.append(f"Credential injection token '@' ({f['count_at']})")
         if f["count_hyphen"] >= 2:
             anomalies.append(f"Excessive delimiter hyphens '-' ({f['count_hyphen']})")
-        if f["domain_length"] > 24:
+        if f["domain_length"] > 25:
             anomalies.append(f"Abnormally long spoofed domain ({f['domain_length']} chars)")
-        if f["url_length"] > 55:
+        if f["url_length"] > 75:
             anomalies.append(f"Extended obfuscated URL length ({f['url_length']} chars)")
         if f["count_dot"] >= 3:
             anomalies.append(f"Multiple subdomain levels / dots '.' ({f['count_dot']})")
@@ -222,8 +224,11 @@ def analyze_feature_triggers(features: pd.DataFrame, is_phishing: bool) -> str:
 @st.cache_data
 def verify_and_load_dataset():
     """
-    Looks for 'PhiUSIIL_Dataset.csv' in the local workspace directory.
-    Loads and downcasts data into integer types to protect RAM.
+    Loads and balances the baseline dataset with strictly aligned label semantics:
+        1 = Phishing / Unsafe
+        0 = Safe / Legitimate
+    Draws a stratified 50/50 balanced sample across the entire dataset to prevent
+    class imbalance bias while remaining fast on an Intel i5 7th Gen laptop.
     """
     target_filename = "PhiUSIIL_Dataset.csv"
     candidate_paths = [
@@ -241,7 +246,8 @@ def verify_and_load_dataset():
             break
 
     if resolved_path is None:
-        urls = [
+        # Synthetic fallback with explicitly aligned semantics: 0=Safe, 1=Phishing
+        sample_urls = [
             "https://www.google.com",
             "https://www.github.com",
             "https://www.microsoft.com",
@@ -251,30 +257,63 @@ def verify_and_load_dataset():
             "http://secure-appleid-unlock-session.com/auth?token=x99",
             "http://chase-security-alert-update.net/auth.html?session=abc-123&user=victim@test.com",
         ] * 2500
-        raw_labels = ([1] * 4 + [0] * 4) * 2500
-        df_raw = pd.DataFrame({"URL": urls, "label": raw_labels})
-        active_source_name = "Synthetic PhiUSIIL Baseline (In-Memory Fallback)"
+        labels = ([0] * 4 + [1] * 4) * 2500
+        df_list = []
+        for u, l in zip(sample_urls, labels):
+            row = extract_lexical_features(u)
+            row["label"] = np.int8(l)
+            df_list.append(row)
+        feat_df = pd.concat(df_list, ignore_index=True)
+        active_source_name = "Synthetic Balanced Fallback (0=Safe, 1=Phish)"
     else:
-        df_raw = pd.read_csv(resolved_path, nrows=20000)
         active_source_name = os.path.basename(resolved_path)
 
-    if "url_length" in df_raw.columns:
-        feat_df = df_raw.copy()
-    else:
-        urls = df_raw["URL"].astype(str)
-        parsed = urls.apply(urlparse)
-        feat_df = pd.DataFrame({
-            "url_length": urls.str.len().astype(np.int16),
-            "domain_length": parsed.apply(lambda p: len(p.netloc)).astype(np.int16),
-            "path_length": parsed.apply(lambda p: len(p.path)).astype(np.int16),
-            "count_question": urls.str.count(r"\?").astype(np.int8),
-            "count_hyphen": urls.str.count(r"-").astype(np.int8),
-            "count_equal": urls.str.count(r"=").astype(np.int8),
-            "count_dot": urls.str.count(r"\.").astype(np.int8),
-            "count_at": urls.str.count(r"@").astype(np.int8),
-            "label": (df_raw["label"] == 0).astype(np.int8) if "label" in df_raw.columns else 0,
-        })
+        # Detect whether reading pre-extracted 'dataset_preview.csv' or raw 'PhiUSIIL'
+        is_preview_format = resolved_path.endswith("dataset_preview.csv")
 
+        if is_preview_format:
+            # dataset_preview.csv is already pre-extracted with aligned semantics: 0=Safe, 1=Phishing
+            raw_preview = pd.read_csv(resolved_path)
+            feat_df = raw_preview.copy()
+        else:
+            # Raw PhiUSIIL CSV: Read full dataset using only URL and label for memory efficiency
+            raw_full = pd.read_csv(resolved_path, usecols=["URL", "label"])
+
+            # FIX 1 (Label Alignment): In raw PhiUSIIL, 1 is Legitimate and 0 is Phishing.
+            # Invert consistently: raw 0 (Phishing) -> 1, raw 1 (Legitimate) -> 0.
+            raw_full["label"] = (raw_full["label"] == 0).astype(np.int8)
+
+            # Feature Extraction over full dataset URLs
+            urls = raw_full["URL"].astype(str)
+            parsed = urls.apply(urlparse)
+            feat_df = pd.DataFrame({
+                "url_length": urls.str.len().astype(np.int16),
+                "domain_length": parsed.apply(lambda p: len(p.netloc)).astype(np.int16),
+                "path_length": parsed.apply(lambda p: len(p.path)).astype(np.int16),
+                "count_question": urls.str.count(r"\?").astype(np.int8),
+                "count_hyphen": urls.str.count(r"-").astype(np.int8),
+                "count_equal": urls.str.count(r"=").astype(np.int8),
+                "count_dot": urls.str.count(r"\.").astype(np.int8),
+                "count_at": urls.str.count(r"@").astype(np.int8),
+                "label": raw_full["label"].astype(np.int8),
+            })
+
+        # FIX 2 (Balanced Dataset Sampling across full dataset):
+        # Sample an equal 50/50 ratio of safe (0) and phishing (1) URLs across the entire dataset
+        safe_pool = feat_df[feat_df["label"] == 0]
+        phish_pool = feat_df[feat_df["label"] == 1]
+        sample_target = min(len(safe_pool), len(phish_pool), 15000)
+
+        balanced_safe = safe_pool.sample(n=sample_target, random_state=42)
+        balanced_phish = phish_pool.sample(n=sample_target, random_state=42)
+
+        feat_df = (
+            pd.concat([balanced_safe, balanced_phish])
+            .sample(frac=1.0, random_state=42)
+            .reset_index(drop=True)
+        )
+
+    # Apply strict numeric downcasting to minimize RAM
     for col, dt in DTYPE_MAPPING.items():
         if col in feat_df.columns:
             feat_df[col] = feat_df[col].astype(dt)
@@ -362,13 +401,13 @@ rf_engine, gb_engine, xgb_engine, rf_baseline_metrics, gb_baseline_metrics, xgb_
 # =============================================================================
 # 3. TOP PANEL: DATA INGESTION STATUS & USER INPUT
 # =============================================================================
-st.markdown("## 🛡️ PhishCheck - Comparative Tri-Engine URL Security Screening")
+st.markdown("## 🛡️ PhishCheck - URL Security Screening")
 
 st.markdown('<div class="top-panel">', unsafe_allow_html=True)
 
 st.success(
     f"✅ **Active Baseline Dataset:** `{active_source_file}` successfully verified and loaded "
-    f"({len(dataset_df):,} stratified samples | memory footprint: ~{dataset_df.memory_usage(deep=True).sum()/1024:.1f} KB)."
+    f"({len(dataset_df):,} stratified 50/50 balanced instances | memory footprint: ~{dataset_df.memory_usage(deep=True).sum()/1024:.1f} KB | label mapping: 0=Safe, 1=Phish)."
 )
 
 col_input_text, col_preset_select = st.columns([3, 2])
@@ -378,19 +417,19 @@ with col_preset_select:
         "Quick URL Presets:",
         [
             "Custom URL",
+            "Safe - Google Search Query",
+            "Safe - Wikipedia Official Homepage",
             "Phishing - Fake PayPal Security Alert",
             "Phishing - Deceptive Bank Login",
-            "Safe - Google Search Query",
-            "Safe - GitHub Official Repository",
         ],
     )
 
 preset_lookup = {
-    "Custom URL": "http://paypal.com.account-update-security.login-verify.com/login?cmd=_login-run&id=user@example.com",
+    "Custom URL": "https://www.google.com",
+    "Safe - Google Search Query": "https://www.google.com",
+    "Safe - Wikipedia Official Homepage": "https://www.wikipedia.org",
     "Phishing - Fake PayPal Security Alert": "http://paypal-verification-account-security.tk/login?cmd=_login-run&id=1029",
     "Phishing - Deceptive Bank Login": "http://chase-security-alert-update.net/auth.html?session=abc-123&user=victim@test.com",
-    "Safe - Google Search Query": "https://www.google.com/search?q=cybersecurity+phishing+dataset+phiusiil",
-    "Safe - GitHub Official Repository": "https://github.com/torvalds/linux/commit/801456860361",
 }
 
 default_input_url = preset_lookup[sample_preset]
@@ -410,7 +449,7 @@ st.markdown("</div>", unsafe_allow_html=True)
 # =============================================================================
 # 4. STRUCTURAL LAYOUT: THREE-COLUMN COMPARATIVE TIMELINE
 # =============================================================================
-# Feature extraction execution
+# Feature extraction execution using aligned url_cleaned
 t0_feat = time.perf_counter()
 target_features = extract_lexical_features(user_url)
 t_feat_ms = (time.perf_counter() - t0_feat) * 1000
@@ -432,6 +471,21 @@ t0_xgb = time.perf_counter()
 xgb_pred_val = xgb_engine.predict(target_features)[0]
 xgb_prob_val = xgb_engine.predict_proba(target_features)[0]
 t_xgb_ms = (time.perf_counter() - t0_xgb) * 1000
+
+# Proportional Speed Calculation for Row C Execution Latency Visual Bars
+# Faster models (smaller latency) get a fuller, brighter progress bar with rocket tip 🚀
+max_lat = max(t_rf_ms, t_gb_ms, t_xgb_ms, 0.0001)
+min_lat = min(t_rf_ms, t_gb_ms, t_xgb_ms)
+lat_spread = max_lat - min_lat
+
+if lat_spread < 0.0001:
+    rf_speed_pct = 94.0
+    gb_speed_pct = 94.0
+    xgb_speed_pct = 94.0
+else:
+    rf_speed_pct = max(28.0, min(94.0, 32.0 + ((max_lat - t_rf_ms) / lat_spread) * 62.0))
+    gb_speed_pct = max(28.0, min(94.0, 32.0 + ((max_lat - t_gb_ms) / lat_spread) * 62.0))
+    xgb_speed_pct = max(28.0, min(94.0, 32.0 + ((max_lat - t_xgb_ms) / lat_spread) * 62.0))
 
 # Compute composite ranking scores (F1 60% + Accuracy 40%)
 composite_scores = {
@@ -505,7 +559,7 @@ with col_left_rf:
             unsafe_allow_html=True,
         )
 
-    # ROW C: Execution Latency
+    # ROW C: Execution Latency with Proportional Visual Bar & Rocket Tip 🚀
     st.markdown(
         f"""
         <div class="timeline-card">
@@ -518,6 +572,17 @@ with col_left_rf:
                 <div>
                     <span class="metric-label">Feature Parsing:</span>
                     <div style="color:#94a3b8; font-size:13px;">{t_feat_ms:.3f} ms</div>
+                </div>
+            </div>
+            <div style="margin-top:14px;">
+                <div style="display:flex; justify-content:space-between; font-size:11px; color:#94a3b8; margin-bottom:5px;">
+                    <span>Speed Benchmark (Relative)</span>
+                    <span style="color:#38bdf8; font-weight:600;">{rf_speed_pct:.1f}% efficiency</span>
+                </div>
+                <div style="background:rgba(30, 41, 59, 0.85); border:1px solid #1e293b; border-radius:10px; height:14px; width:100%; position:relative;">
+                    <div style="background:linear-gradient(90deg, #0284c7, #38bdf8); width:{rf_speed_pct:.1f}%; height:100%; border-radius:10px; position:relative; box-shadow:0 0 10px rgba(56, 189, 248, 0.65);">
+                        <span style="position:absolute; right:-10px; top:-6px; font-size:14px; line-height:1;">🚀</span>
+                    </div>
                 </div>
             </div>
         </div>
@@ -588,18 +653,18 @@ with col_left_rf:
         )
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # ROW G: Winner / Loser / Ranking Standing
+    # ROW G: Winner / Loser / Ranking Standing with Explicit Composite Score Format
     st.markdown('<div class="timeline-card">', unsafe_allow_html=True)
     st.markdown('<h4 style="margin-top:0; color:#f8fafc;">Row G: Comparative Standing</h4>', unsafe_allow_html=True)
     rf_rank = rank_lookup["Random Forest"]
     if rf_rank == 1:
         st.markdown(
-            '<div class="badge-rank1"><h3 style="margin:0;">🏆 1ST PLACE (WINNER)</h3><div style="font-size:12px; margin-top:4px;">Top composite score.</div></div>',
+            f'<div class="badge-rank1"><h3 style="margin:0;">🏆 1ST PLACE (WINNER)</h3><div style="font-size:12px; margin-top:4px;">Composite Score: {composite_scores["Random Forest"]*100:.2f}%</div></div>',
             unsafe_allow_html=True,
         )
     elif rf_rank == 2:
         st.markdown(
-            '<div class="badge-rank2"><h3 style="margin:0;">🥈 2ND PLACE (RUNNER-UP)</h3><div style="font-size:12px; margin-top:4px;">Solid bagging resilience.</div></div>',
+            f'<div class="badge-rank2"><h3 style="margin:0;">🥈 2ND PLACE (RUNNER-UP)</h3><div style="font-size:12px; margin-top:4px;">Composite Score: {composite_scores["Random Forest"]*100:.2f}%</div></div>',
             unsafe_allow_html=True,
         )
     else:
@@ -667,7 +732,7 @@ with col_mid_gb:
             unsafe_allow_html=True,
         )
 
-    # ROW C: Execution Latency
+    # ROW C: Execution Latency with Proportional Visual Bar & Rocket Tip 🚀
     st.markdown(
         f"""
         <div class="timeline-card">
@@ -680,6 +745,17 @@ with col_mid_gb:
                 <div>
                     <span class="metric-label">Feature Parsing:</span>
                     <div style="color:#94a3b8; font-size:13px;">{t_feat_ms:.3f} ms</div>
+                </div>
+            </div>
+            <div style="margin-top:14px;">
+                <div style="display:flex; justify-content:space-between; font-size:11px; color:#94a3b8; margin-bottom:5px;">
+                    <span>Speed Benchmark (Relative)</span>
+                    <span style="color:#34d399; font-weight:600;">{gb_speed_pct:.1f}% efficiency</span>
+                </div>
+                <div style="background:rgba(30, 41, 59, 0.85); border:1px solid #1e293b; border-radius:10px; height:14px; width:100%; position:relative;">
+                    <div style="background:linear-gradient(90deg, #059669, #34d399); width:{gb_speed_pct:.1f}%; height:100%; border-radius:10px; position:relative; box-shadow:0 0 10px rgba(52, 211, 153, 0.65);">
+                        <span style="position:absolute; right:-10px; top:-6px; font-size:14px; line-height:1;">🚀</span>
+                    </div>
                 </div>
             </div>
         </div>
@@ -750,13 +826,13 @@ with col_mid_gb:
         )
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # ROW G: Winner / Loser / Ranking Standing
+    # ROW G: Winner / Loser / Ranking Standing with Explicit Composite Score Format
     st.markdown('<div class="timeline-card">', unsafe_allow_html=True)
     st.markdown('<h4 style="margin-top:0; color:#f8fafc;">Row G: Comparative Standing</h4>', unsafe_allow_html=True)
     gb_rank = rank_lookup["Gradient Boosting"]
     if gb_rank == 1:
         st.markdown(
-            '<div class="badge-rank1"><h3 style="margin:0;">🏆 1ST PLACE (WINNER)</h3><div style="font-size:12px; margin-top:4px;">Top composite score.</div></div>',
+            f'<div class="badge-rank1"><h3 style="margin:0;">🏆 1ST PLACE (WINNER)</h3><div style="font-size:12px; margin-top:4px;">Composite Score: {composite_scores["Gradient Boosting"]*100:.2f}%</div></div>',
             unsafe_allow_html=True,
         )
     elif gb_rank == 2:
@@ -829,7 +905,7 @@ with col_right_xgb:
             unsafe_allow_html=True,
         )
 
-    # ROW C: Execution Latency
+    # ROW C: Execution Latency with Proportional Visual Bar & Rocket Tip 🚀
     st.markdown(
         f"""
         <div class="timeline-card">
@@ -842,6 +918,17 @@ with col_right_xgb:
                 <div>
                     <span class="metric-label">Feature Parsing:</span>
                     <div style="color:#94a3b8; font-size:13px;">{t_feat_ms:.3f} ms</div>
+                </div>
+            </div>
+            <div style="margin-top:14px;">
+                <div style="display:flex; justify-content:space-between; font-size:11px; color:#94a3b8; margin-bottom:5px;">
+                    <span>Speed Benchmark (Relative)</span>
+                    <span style="color:#c084fc; font-weight:600;">{xgb_speed_pct:.1f}% efficiency</span>
+                </div>
+                <div style="background:rgba(30, 41, 59, 0.85); border:1px solid #1e293b; border-radius:10px; height:14px; width:100%; position:relative;">
+                    <div style="background:linear-gradient(90deg, #7c3aed, #c084fc); width:{xgb_speed_pct:.1f}%; height:100%; border-radius:10px; position:relative; box-shadow:0 0 10px rgba(192, 132, 252, 0.65);">
+                        <span style="position:absolute; right:-10px; top:-6px; font-size:14px; line-height:1;">🚀</span>
+                    </div>
                 </div>
             </div>
         </div>
@@ -912,13 +999,13 @@ with col_right_xgb:
         )
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # ROW G: Winner / Loser / Ranking Standing
+    # ROW G: Winner / Loser / Ranking Standing with Explicit Composite Score Format
     st.markdown('<div class="timeline-card">', unsafe_allow_html=True)
     st.markdown('<h4 style="margin-top:0; color:#f8fafc;">Row G: Comparative Standing</h4>', unsafe_allow_html=True)
     xgb_rank = rank_lookup["XGBoost"]
     if xgb_rank == 1:
         st.markdown(
-            '<div class="badge-rank1"><h3 style="margin:0;">🏆 1ST PLACE (WINNER)</h3><div style="font-size:12px; margin-top:4px;">Top overall composite score.</div></div>',
+            f'<div class="badge-rank1"><h3 style="margin:0;">🏆 1ST PLACE (WINNER)</h3><div style="font-size:12px; margin-top:4px;">Composite Score: {composite_scores["XGBoost"]*100:.2f}%</div></div>',
             unsafe_allow_html=True,
         )
     elif xgb_rank == 2:
