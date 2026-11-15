@@ -616,7 +616,7 @@ with col_left_rf:
         xticklabels=["Safe", "Phish"],
         yticklabels=["Safe", "Phish"],
         ax=ax_rf,
-        annot_kws={"size": 10, "weight": "bold", "color": "#f8fafc"},
+        annot_kws={"size": 10, "weight": "bold"},
     )
     ax_rf.set_title("Random Forest Matrix", color="#f8fafc", fontsize=10, pad=6)
     ax_rf.set_xlabel("Predicted", color="#94a3b8", fontsize=9)
@@ -789,7 +789,7 @@ with col_mid_gb:
         xticklabels=["Safe", "Phish"],
         yticklabels=["Safe", "Phish"],
         ax=ax_gb,
-        annot_kws={"size": 10, "weight": "bold", "color": "#f8fafc"},
+        annot_kws={"size": 10, "weight": "bold"},
     )
     ax_gb.set_title("Gradient Boosting Matrix", color="#f8fafc", fontsize=10, pad=6)
     ax_gb.set_xlabel("Predicted", color="#94a3b8", fontsize=9)
@@ -962,7 +962,7 @@ with col_right_xgb:
         xticklabels=["Safe", "Phish"],
         yticklabels=["Safe", "Phish"],
         ax=ax_xgb,
-        annot_kws={"size": 10, "weight": "bold", "color": "#f8fafc"},
+        annot_kws={"size": 10, "weight": "bold"},
     )
     ax_xgb.set_title("XGBoost Matrix", color="#f8fafc", fontsize=10, pad=6)
     ax_xgb.set_xlabel("Predicted", color="#94a3b8", fontsize=9)
